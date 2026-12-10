@@ -73,11 +73,15 @@ def _style(couche, table):
                                                   QgsProperty.fromExpression(COULEUR))
     else:
         sym = QgsFillSymbol.createSimple({"outline_width": "0.2"})
-        sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.FillColor,
-                                                  QgsProperty.fromExpression(COULEUR))
+        # remplissage réservé aux vraies surfaces (hachures, solides, faces) ;
+        # une polyligne fermée (cadre, lot, bâtiment) ne garde que son contour
+        sym.symbolLayer(0).setDataDefinedProperty(
+            QgsSymbolLayer.Property.FillColor, QgsProperty.fromExpression(
+                "CASE WHEN regexp_match(\"type_cad\", 'Hatch|Solid|Trace|Face') "
+                "THEN set_color_part(" + COULEUR + ", 'alpha', 115) "
+                "ELSE '0,0,0,0' END"))
         sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.StrokeColor,
                                                   QgsProperty.fromExpression(COULEUR))
-        sym.setOpacity(0.45)
     couche.setRenderer(QgsSingleSymbolRenderer(sym))
 
 

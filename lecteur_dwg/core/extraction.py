@@ -179,11 +179,42 @@ def extraire(source, moteur, chemin_gpkg, wkt_srs, info_fichier, options,
 
 def _une_passe(source, moteur, chemin_gpkg, srs, info_fichier, options,
                journal, progression, annule, encodage):
+    """Une lecture complète. En cas d'échec, le GeoPackage partiel est fermé puis
+    supprimé, sinon Windows le garde verrouillé et le moteur suivant ne peut plus écrire."""
+    etat = {}
+    try:
+        return _une_passe_brute(source, moteur, chemin_gpkg, srs, info_fichier, options,
+                                journal, progression, annule, encodage, etat)
+    except BaseException as erreur:
+        # les cadres de la trace gardent la source ouverte : on les vide d'abord
+        import traceback
+        traceback.clear_frames(erreur.__traceback__)
+        ds = etat.pop("ds_out", None)
+        if ds is not None:
+            try:
+                ds.RollbackTransaction()
+            except Exception:
+                pass
+        ds = None
+        etat.clear()
+        import gc
+        gc.collect()
+        try:
+            if os.path.exists(chemin_gpkg):
+                ogr.GetDriverByName("GPKG").DeleteDataSource(chemin_gpkg)
+        except Exception:
+            pass
+        raise
+
+
+def _une_passe_brute(source, moteur, chemin_gpkg, srs, info_fichier, options,
+                     journal, progression, annule, encodage, etat):
     ds_in = _ouvrir(source, moteur, encodage)
     if ds_in is None or ds_in.GetLayerCount() == 0:
         raise RuntimeError("la source ne contient aucune couche lisible")
 
     ds_out, sorties = _creer_sortie(chemin_gpkg, srs, options.get("ecraser", True))
+    etat["ds_out"] = ds_out
     compte = {t: 0 for t in TABLES}
     par_type, ignores, suspects = {}, 0, 0
     env = [None, None, None, None]
@@ -210,8 +241,6 @@ def _une_passe(source, moteur, chemin_gpkg, srs, info_fichier, options,
             vus += 1
             if vus % 2000 == 0:
                 if annule():
-                    ds_out.RollbackTransaction()
-                    ds_out = None
                     raise Annule()
                 if total:
                     progression(min(99.0, vus * 100.0 / total))
@@ -320,6 +349,8 @@ def _une_passe(source, moteur, chemin_gpkg, srs, info_fichier, options,
                 if ds_out.GetLayer(i).GetName() == nom:
                     ds_out.DeleteLayer(i)
                     break
+    etat.clear()
+    sorties = None
     ds_out = None
     ds_in = None
     progression(100.0)

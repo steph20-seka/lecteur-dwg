@@ -2,7 +2,7 @@
 
 Plugin QGIS (3.30 et plus) qui lit les DWG de toutes les versions d'AutoCAD et les importe proprement dans QGIS.
 
-> Version expérimentale : les essais version par version (R1.4 à 2018) sont en cours.
+> Testé sur 15 dessins d'essai, du DWG R1.4 au format 2018, tous lus avec calques et couleurs. Reste en version expérimentale tant qu'il n'a pas été éprouvé sur des plans de terrain.
 
 ## Ce qu'il fait
 

@@ -47,8 +47,20 @@ def importer_fichier(chemin, dossier_sortie, wkt_srs, options, journal,
                 sous = os.path.join(tmp, ident)
                 os.makedirs(sous)
                 source = fonction(chemin, sous, journal, annule) if fonction else chemin
-                bilan = extraction.extraire(source, ident, gpkg, wkt_srs, info, options,
-                                            journal, progression, annule)
+                try:
+                    bilan = extraction.extraire(source, ident, gpkg, wkt_srs, info, options,
+                                                journal, progression, annule)
+                except (lecteurs.Annule, extraction.Annule):
+                    raise
+                except Exception as e_dxf:
+                    if not str(source).lower().endswith(".dxf"):
+                        raise
+                    # DXF refusé par GDAL : on le répare puis on réessaie une fois
+                    journal("    DXF refusé ({}), réparation puis nouvel essai"
+                            .format(str(e_dxf).splitlines()[0][-120:]))
+                    source = lecteurs.reparer_dxf(source)
+                    bilan = extraction.extraire(source, ident, gpkg, wkt_srs, info, options,
+                                                journal, progression, annule)
             except (lecteurs.Annule, extraction.Annule):
                 raise lecteurs.Annule()
             except Exception as e:

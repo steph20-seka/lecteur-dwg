@@ -294,3 +294,62 @@ def telecharger_libredwg(journal, pourcent=None, annule=lambda: False):
         raise RuntimeError("dwg2dxf.exe absent de l'archive.")
     journal("LibreDWG prêt : " + dest)
     return exe
+
+
+# ------------------------------------------------------------------ réparation DXF
+
+def reparer_dxf(chemin):
+    """Corrige les défauts de DXF qui font échouer GDAL (vus sur les DWG anciens
+    convertis par LibreDWG) et renvoie le chemin d'une copie réparée :
+      - 3DLINE (objet d'avant R13) renommé en LINE ;
+      - POLYLINE sans aucun VERTEX supprimée (elle n'a pas de géométrie) ;
+      - suite de VERTEX sans SEQEND final : SEQEND ajouté.
+    Le DXF est lu par paires (code de groupe, valeur)."""
+    with open(chemin, "r", encoding="latin-1", newline="") as f:
+        lignes = f.read().splitlines()
+    paires = [(lignes[i].strip(), lignes[i + 1]) for i in range(0, len(lignes) - 1, 2)]
+
+    # découpage en entités : chaque bloc commence par un code 0
+    entites, courant = [], []
+    for code, val in paires:
+        if code == "0" and courant:
+            entites.append(courant)
+            courant = []
+        courant.append((code, val))
+    if courant:
+        entites.append(courant)
+
+    sortie, i, n = [], 0, len(entites)
+    while i < n:
+        e = entites[i]
+        nom = e[0][1].strip()
+        if nom == "3DLINE":
+            e = [("0", "LINE")] + e[1:]
+        if nom == "POLYLINE":
+            j = i + 1
+            sommets = []
+            while j < n and entites[j][0][1].strip() == "VERTEX":
+                sommets.append(entites[j])
+                j += 1
+            if not sommets:
+                i = j          # polyligne vide : on la retire
+                continue
+            sortie.append(e)
+            sortie += sommets
+            if j < n and entites[j][0][1].strip() == "SEQEND":
+                sortie.append(entites[j])
+                j += 1
+            else:
+                calque = next((v for c, v in e if c == "8"), "0")
+                sortie.append([("0", "SEQEND"), ("8", calque)])
+            i = j
+            continue
+        sortie.append(e)
+        i += 1
+
+    dest = os.path.splitext(chemin)[0] + "_repare.dxf"
+    with open(dest, "w", encoding="latin-1", newline="\r\n") as f:
+        for e in sortie:
+            for code, val in e:
+                f.write("{:>3}\n{}\n".format(code, val))
+    return dest
