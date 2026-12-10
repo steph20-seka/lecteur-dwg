@@ -353,3 +353,44 @@ def reparer_dxf(chemin):
             for code, val in e:
                 f.write("{:>3}\n{}\n".format(code, val))
     return dest
+
+
+# ------------------------------------------------------------------ calques
+
+def lister_calques(chemin, annule=lambda: False):
+    """Noms des calques d'un dessin, sans lire toute la géométrie.
+    DWG : outil dwglayers de LibreDWG. DXF : lecture de la seule table LAYER."""
+    if chemin.lower().endswith(".dxf"):
+        noms, dans_table, prec = [], False, None
+        with open(chemin, "r", encoding="utf-8", errors="replace") as f:
+            for i, ligne in enumerate(f):
+                v = ligne.strip()
+                if i % 2 == 0:
+                    code = v
+                    continue
+                if code == "0" and v == "TABLE":
+                    prec = "TABLE"
+                    continue
+                if prec == "TABLE" and code == "2":
+                    dans_table = (v == "LAYER")
+                    prec = None
+                    continue
+                if dans_table and code == "0" and v == "ENDTAB":
+                    break
+                if code == "0" and v == "ENTITIES":
+                    break
+                if dans_table and code == "2":
+                    noms.append(v)
+        return sorted(set(noms), key=str.lower)
+    exe = trouver_libredwg("dwglayers")
+    if not exe:
+        raise RuntimeError("LibreDWG absent : téléchargez-le depuis la fenêtre du plugin")
+    tmp = tempfile.mkdtemp(prefix="lecteur_dwg_")
+    try:
+        src = _copie_ascii(chemin, tmp)
+        code, txt = _executer([exe, src], print, annule)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    noms = [l.strip() for l in txt.splitlines()
+            if l.strip() and not l.lower().startswith(("warning", "error", "erreur"))]
+    return sorted(set(noms), key=str.lower)

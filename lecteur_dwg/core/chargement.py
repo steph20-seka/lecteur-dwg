@@ -23,8 +23,8 @@ from qgis.core import (
 )
 from qgis.PyQt.QtGui import QColor
 
-ORDRE = ("textes", "points", "lignes", "polygones")
-LIBELLES = {"textes": "textes", "points": "points", "lignes": "lignes",
+ORDRE = ("textes", "points", "blocs", "lignes", "polygones")
+LIBELLES = {"textes": "textes", "points": "points", "blocs": "blocs", "lignes": "lignes",
             "polygones": "polygones"}
 COULEUR = 'coalesce("couleur", \'#000000\')'
 
@@ -83,6 +83,14 @@ def _style(couche, table):
 
     epaisseur = ('CASE WHEN coalesce("epaisseur", 0) > 0.25 THEN "epaisseur" ELSE 0.18 END'
                  if "epaisseur" in champs else "0.18")
+    if table == "blocs":
+        # point d'insertion des blocs : invisible (le bloc est déjà dessiné),
+        # mais interrogeable avec ses attributs
+        sym = QgsMarkerSymbol.createSimple({"name": "cross", "size": "0",
+                                            "outline_style": "no"})
+        couche.setRenderer(QgsSingleSymbolRenderer(sym))
+        return
+
     if table == "points":
         sym = QgsMarkerSymbol.createSimple({"name": "circle", "size": "0.8",
                                             "outline_style": "no"})
@@ -156,8 +164,12 @@ def _couche(gpkg, table, nom, filtre=None):
     couche = QgsVectorLayer(uri, nom, "ogr")
     if not couche.isValid():
         return None
-    if filtre:
-        couche.setSubsetString(filtre)
+    filtres = [filtre] if filtre else []
+    if "hors_dessin" in couche.fields().names():
+        # objets à coordonnées absurdes : gardés dans le fichier, masqués ici
+        filtres.append('coalesce("hors_dessin", 0) = 0')
+    if filtres:
+        couche.setSubsetString(" AND ".join("({})".format(f) for f in filtres))
     _style(couche, table)
     return couche
 
@@ -170,10 +182,10 @@ def tables_presentes(gpkg):
     return [t for t in ORDRE if t in noms]
 
 
-def calques_cad(gpkg, table):
+def calques_cad(gpkg, table, champ="calque"):
     from osgeo import ogr
     ds = ogr.Open(gpkg)
-    res = ds.ExecuteSQL('SELECT DISTINCT calque FROM "{}" ORDER BY calque'.format(table))
+    res = ds.ExecuteSQL('SELECT DISTINCT "{}" FROM "{}" ORDER BY 1'.format(champ, table))
     valeurs = [f.GetField(0) for f in res]
     ds.ReleaseResultSet(res)
     ds = None
@@ -197,9 +209,10 @@ def charger(gpkg, titre, mode="calque", srs_authid=None):
     tables = tables_presentes(gpkg)
 
     par_calque = {}
-    if mode == "calque":
+    champ = "couleur" if mode == "couleur" else "calque"
+    if mode in ("calque", "couleur"):
         for table in tables:
-            for calque in calques_cad(gpkg, table):
+            for calque in calques_cad(gpkg, table, champ):
                 par_calque.setdefault(calque, []).append(table)
         # Trop de calques : des centaines de couches ralentiraient QGIS
         if len(par_calque) > LIMITE_CALQUES:
@@ -219,7 +232,7 @@ def charger(gpkg, titre, mode="calque", srs_authid=None):
         echappe = calque.replace("'", "''")
         for table in [t for t in ORDRE if t in par_calque[calque]]:
             c = _couche(gpkg, table, "{} ({})".format(calque, LIBELLES[table]),
-                        "\"calque\" = '{}'".format(echappe))
+                        "\"{}\" = '{}'".format(champ, echappe))
             if c:
                 projet.addMapLayer(c, False)
                 sous.addLayer(c)

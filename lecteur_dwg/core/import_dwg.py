@@ -12,10 +12,39 @@ import tempfile
 
 from qgis.core import Qgis, QgsMessageLog, QgsTask
 
-from . import chargement, extraction, lecteurs
+from . import calage, chargement, extraction, lecteurs
 from .versions import CODES_ANCIENS, decrire
 
 TAG = "Lecteur DWG"
+
+
+def _coordonnees_locales(emprise):
+    return bool(emprise and emprise[0] is not None and
+                max(abs(v) for v in emprise) < 100000)
+
+
+def _suites(bilan, options, journal):
+    """Après la lecture : calage automatique, reprojection, export Shapefile."""
+    from osgeo import gdal
+    gpkg = bilan["gpkg"]
+    if options.get("calage_auto", True) and _coordonnees_locales(bilan["emprise"]):
+        try:
+            bilan["calage"] = calage.caler_auto(gpkg, journal)
+        except Exception as e:
+            journal("    calage automatique impossible : {}".format(e))
+    cible = options.get("srs_cible_wkt")
+    if cible:
+        tmp = gpkg[:-5] + "_reproj.gpkg"
+        gdal.VectorTranslate(tmp, gpkg, format="GPKG", dstSRS=cible, reproject=True,
+                             accessMode="overwrite")
+        os.replace(tmp, gpkg)
+        journal("    reprojeté vers " + options.get("srs_cible_nom", "le SCR cible"))
+    if options.get("shapefile"):
+        dossier = gpkg[:-5] + "_shp"
+        os.makedirs(dossier, exist_ok=True)
+        gdal.VectorTranslate(dossier, gpkg, format="ESRI Shapefile",
+                             layerCreationOptions=["ENCODING=UTF-8"], accessMode="overwrite")
+        journal("    Shapefile écrit dans " + dossier)
 
 
 def _lire_source(source, ident, gpkg, wkt_srs, info, options, journal, progression,
@@ -93,13 +122,17 @@ def importer_fichier(chemin, dossier_sortie, wkt_srs, options, journal,
                 journal("    aucune entité lue, moteur suivant")
                 continue
             bilan.update({"gpkg": gpkg, "moteur": libelle, "info": info})
+            _suites(bilan, options, journal)
             c = bilan["compte"]
             journal("    réussi : {} textes, {} points, {} lignes, {} polygones"
                     .format(c["textes"], c["points"], c["lignes"], c["polygones"]))
             if bilan["ignores"]:
                 journal("    {} entité(s) ignorée(s) (espace papier ou géométrie vide)"
                         .format(bilan["ignores"]))
-            journal("    " + extraction.diagnostic_coordonnees(bilan["emprise"]))
+            if bilan.get("calage"):
+                journal("    plan calé : coordonnées terrain dans le SCR choisi")
+            else:
+                journal("    " + extraction.diagnostic_coordonnees(bilan["emprise"]))
             return bilan
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -158,7 +191,8 @@ class TacheImport(QgsTask):
                     os.path.basename(info["chemin"])
                 try:
                     _, mode = chargement.charger(r["gpkg"], titre,
-                                                 self.options.get("mode", "calque"), self.authid)
+                                                 self.options.get("mode", "calque"),
+                                                 self.options.get("srs_cible_nom") or self.authid)
                     if mode != self.options.get("mode", "calque"):
                         self._journal("  plus de {} calques CAO : chargé par type d'entité"
                                       .format(chargement.LIMITE_CALQUES))

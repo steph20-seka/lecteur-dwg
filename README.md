@@ -2,7 +2,7 @@
 
 Plugin QGIS (3.30 et plus) qui lit les DWG de toutes les versions d'AutoCAD et les importe proprement dans QGIS.
 
-> Testé sur 15 dessins d'essai (DWG R1.4 à 2018) et sur trois dossiers techniques réels en DWG 2018, rendus comparés au dessin d'origine. Version encore expérimentale.
+> Testé sur 15 dessins d'essai (DWG R1.4 à 2018), trois dossiers techniques réels en DWG 2018 (calés au millimètre, surfaces égales aux contenances) et un assemblage urbain de 38 Mo (264 000 objets). Version encore expérimentale.
 
 ## Ce qu'il fait
 
@@ -13,6 +13,11 @@ Plugin QGIS (3.30 et plus) qui lit les DWG de toutes les versions d'AutoCAD et l
   3. GDAL fourni avec QGIS, pour le seul format 2000.
 - Lit le DXF obtenu avec ezdxf (fourni dans le plugin), qui applique les règles d'AutoCAD à n'importe quel dessin : couleurs DuCalque et DuBloc, types de ligne et LTSCALE, épaisseurs, blocs imbriqués et attributs, cotes, hachures, alignement exact des textes et des textes multilignes. GDAL reste en secours.
 - Écrit un GeoPackage à quatre tables : `points`, `textes`, `lignes`, `polygones`, avec les champs `calque`, `type_cad`, `handle`, `couleur`, `type_ligne`. Les traits gardent `motif` (type de ligne en unités du dessin) et `epaisseur` (mm). Les textes gardent `texte`, `hauteur`, `angle`, `facteur_largeur` et `police`, posés sur leur ligne de base. Les points gardent `x`, `y`, `z`, et les blocs leur nom et leurs attributs (`bloc`, `attributs`).
+- Écrit aussi une table `blocs` : un point par insertion de bloc avec son nom, sa rotation, ses échelles, son altitude et **une colonne par attribut** (`att_alt`, `att_num`...), interrogeable et filtrable dans QGIS.
+- **Cale automatiquement les plans dessinés en coordonnées papier** (dossiers techniques, extraits topographiques) : le tableau des coordonnées (B1 X Y...) est lu, chaque borne est retrouvée sur le contour du lot, puis une similitude (Helmert) est ajustée par moindres carrés. Le calage est refusé si l'écart est trop fort. Calage par points de calage disponible dans Processing.
+- Repère les objets à coordonnées aberrantes (restes d'anciens calages) : gardés avec `hors_dessin = 1`, masqués à l'affichage.
+- Signale les références externes (XREF) absentes.
+- Choix des calques à importer, reprojection vers un autre SCR, export Shapefile en plus du GeoPackage, regroupement par couleur pour les dessins tout sur le calque 0.
 - Charge le résultat dans le projet : un groupe par calque CAO (ou quatre couches par type), aux couleurs du dessin, textes à leur taille réelle.
 - Tourne en arrière-plan : QGIS reste utilisable pendant l'import.
 
@@ -21,6 +26,7 @@ Plugin QGIS (3.30 et plus) qui lit les DWG de toutes les versions d'AutoCAD et l
 - Menu `Vector > Lecteur DWG`, ou le bouton de la barre d'outils.
 - Glisser-déposer un `.dwg` sur QGIS : import direct avec les derniers réglages.
 - `Processing Toolbox > Lecteur DWG > Lire un DWG (toutes versions) vers GeoPackage`, utilisable en lot sur un dossier.
+- `Processing Toolbox > Lecteur DWG > Caler un dessin importé` : automatique ou par points (« x y X Y », un point par ligne), avec le résidu de chaque point.
 
 ## À savoir
 

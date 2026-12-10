@@ -44,18 +44,21 @@ from osgeo import ogr, osr
 
 ogr.UseExceptions()
 
-TABLES = ("points", "textes", "lignes", "polygones")
-TYPES_GEOM = {"points": ogr.wkbPoint25D, "textes": ogr.wkbPoint,
+TABLES = ("points", "blocs", "textes", "lignes", "polygones")
+TYPES_GEOM = {"points": ogr.wkbPoint25D, "blocs": ogr.wkbPoint25D, "textes": ogr.wkbPoint,
               "lignes": ogr.wkbMultiLineString, "polygones": ogr.wkbMultiPolygon}
 CHAMPS_COMMUNS = [("calque", ogr.OFTString), ("type_cad", ogr.OFTString),
                   ("handle", ogr.OFTString), ("couleur", ogr.OFTString),
                   ("type_ligne", ogr.OFTString), ("motif", ogr.OFTString),
-                  ("epaisseur", ogr.OFTReal), ("espace", ogr.OFTString)]
+                  ("epaisseur", ogr.OFTReal), ("espace", ogr.OFTString),
+                  ("hors_dessin", ogr.OFTInteger)]
 CHAMPS = {
     "textes": [("texte", ogr.OFTString), ("hauteur", ogr.OFTReal), ("angle", ogr.OFTReal),
                ("facteur_largeur", ogr.OFTReal), ("police", ogr.OFTString)],
-    "points": [("x", ogr.OFTReal), ("y", ogr.OFTReal), ("z", ogr.OFTReal),
-               ("bloc", ogr.OFTString), ("attributs", ogr.OFTString)],
+    "points": [("x", ogr.OFTReal), ("y", ogr.OFTReal), ("z", ogr.OFTReal)],
+    "blocs": [("bloc", ogr.OFTString), ("rotation", ogr.OFTReal), ("echelle_x", ogr.OFTReal),
+              ("echelle_y", ogr.OFTReal), ("x", ogr.OFTReal), ("y", ogr.OFTReal),
+              ("z", ogr.OFTReal)],
     "lignes": [("longueur", ogr.OFTReal)],
     "polygones": [("surface", ogr.OFTReal), ("plein", ogr.OFTInteger)],
 }
@@ -71,8 +74,13 @@ class Annule(Exception):
 class Capteur(BackendInterface):
     """Reçoit les éléments simples produits par ezdxf et les écrit dans le GeoPackage."""
 
-    def __init__(self, couches, sagitta, options, annule, espace):
+    def __init__(self, couches, sagitta, options, annule, espace, total=0,
+                 progression=None, champs_attributs=None):
         self.couches = couches
+        self.total = total
+        self.progression = progression
+        self.champs_attributs = champs_attributs or {}
+        self.objets = []            # (table, fid, xmin, ymin, xmax, ymax) pour le contrôle
         self.sagitta = sagitta
         self.options = options
         self.annule = annule
@@ -98,8 +106,11 @@ class Capteur(BackendInterface):
             t = entity.dxftype()
             self.par_type[t] = self.par_type.get(t, 0) + 1
             self.vus += 1
-            if self.vus % 500 == 0 and self.annule():
-                raise Annule()
+            if self.vus % 500 == 0:
+                if self.annule():
+                    raise Annule()
+                if self.progression and self.total:
+                    self.progression(min(99.0, self.vus * 100.0 / self.total))
             if t == "INSERT":
                 self._point_bloc(entity)
 
@@ -194,31 +205,35 @@ class Capteur(BackendInterface):
 
     # --- outils
     def _point_bloc(self, insert):
+        """Point d'insertion du bloc : nom, rotation, échelles, altitude et
+        un champ par attribut (numéro de borne, altitude, matricule...)."""
         p = insert.dxf.insert
-        g = ogr.Geometry(ogr.wkbPoint25D)
         try:
             p = insert.ocs().to_wcs(p)
         except Exception:
             pass
+        g = ogr.Geometry(ogr.wkbPoint25D)
         g.AddPoint(p.x, p.y, p.z)
-        attribs = {}
-        try:
-            for a in insert.attribs:
-                attribs[a.dxf.tag] = a.dxf.text
-        except Exception:
-            pass
-        f = ogr.Feature(self.couches["points"].GetLayerDefn())
+        f = ogr.Feature(self.couches["blocs"].GetLayerDefn())
         f.SetField("calque", insert.dxf.layer)
         f.SetField("type_cad", "INSERT")
         f.SetField("handle", insert.dxf.handle)
         f.SetField("espace", self.espace)
         f.SetField("bloc", insert.dxf.name)
-        if attribs:
-            f.SetField("attributs", json.dumps(attribs, ensure_ascii=False))
+        f.SetField("rotation", float(insert.dxf.get("rotation", 0.0)))
+        f.SetField("echelle_x", float(insert.dxf.get("xscale", 1.0)))
+        f.SetField("echelle_y", float(insert.dxf.get("yscale", 1.0)))
         f.SetField("x", p.x)
         f.SetField("y", p.y)
         f.SetField("z", p.z)
-        self._ecrire("points", f, g)
+        try:
+            for a in insert.attribs:
+                champ = self.champs_attributs.get(a.dxf.tag)
+                if champ:
+                    f.SetField(champ, a.dxf.text)
+        except Exception:
+            pass
+        self._ecrire("blocs", f, g)
 
     def _objet(self, table, g, properties):
         f = ogr.Feature(self.couches[table].GetLayerDefn())
@@ -272,6 +287,7 @@ class Capteur(BackendInterface):
         self.couches[table].CreateFeature(f)
         self.compte[table] += 1
         xmin, xmax, ymin, ymax = g.GetEnvelope()
+        self.objets.append((table, f.GetFID(), xmin, ymin, xmax, ymax))
         e = self.env
         self.env = [xmin if e[0] is None else min(e[0], xmin),
                     ymin if e[1] is None else min(e[1], ymin),
@@ -361,10 +377,16 @@ def lire(source, chemin_gpkg, wkt_srs, info_fichier, options, journal, progressi
     if audit.has_errors:
         journal("    {} défaut(s) du DXF corrigé(s) à la lecture".format(len(audit.errors)))
 
+    _signaler_xref(doc, info_fichier.get("chemin", source), journal)
+
     srs = osr.SpatialReference()
     srs.ImportFromWkt(wkt_srs)
     srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-    ds, couches = _creer_sortie(chemin_gpkg, srs, options.get("ecraser", True))
+    champs_attributs = _champs_attributs(doc)
+    ds, couches = _creer_sortie(chemin_gpkg, srs, options.get("ecraser", True),
+                                champs_attributs)
+    calques = options.get("calques") or None
+    filtre = (lambda e: e.dxf.get("layer", "0") in calques) if calques else None
 
     try:
         msp = doc.modelspace()
@@ -396,16 +418,19 @@ def lire(source, chemin_gpkg, wkt_srs, info_fichier, options, journal, progressi
             ctx = RenderContext(doc)
             lp = LayoutProperties.from_layout(disp)
             lp.set_colors("#ffffff")               # fond blanc : couleur 7 en noir
-            capteur = Capteur(couches, sagitta, options, annule, espace)
+            capteur = Capteur(couches, sagitta, options, annule, espace, len(disp),
+                              progression if len(dispositions) == 1 else None,
+                              champs_attributs)
             capteur.ltscale = ltscale
             front = _creer_frontend(ctx, capteur, config)
-            front.draw_layout(disp, finalize=True, layout_properties=lp)
+            front.draw_layout(disp, finalize=True, layout_properties=lp, filter_func=filtre)
             progression((i + 1) * 100.0 / len(dispositions))
             if bilan_total is None:
                 bilan_total = capteur
             else:
                 for t in TABLES:
                     bilan_total.compte[t] += capteur.compte[t]
+                bilan_total.objets += capteur.objets
                 for k, v in capteur.par_type.items():
                     bilan_total.par_type[k] = bilan_total.par_type.get(k, 0) + v
                 e1, e2 = bilan_total.env, capteur.env
@@ -413,6 +438,10 @@ def lire(source, chemin_gpkg, wkt_srs, info_fichier, options, journal, progressi
                     bilan_total.env = e2 if e1[0] is None else [
                         min(e1[0], e2[0]), min(e1[1], e2[1]),
                         max(e1[2], e2[2]), max(e1[3], e2[3])]
+        hors, emprise = _controle_coordonnees(couches, bilan_total.objets)
+        if hors:
+            journal("    {} objet(s) à des coordonnées sans rapport avec le reste du dessin : "
+                    "gardés mais masqués (champ hors_dessin = 1)".format(hors))
         ds.CommitTransaction()
     except BaseException:
         try:
@@ -439,10 +468,10 @@ def lire(source, chemin_gpkg, wkt_srs, info_fichier, options, journal, progressi
     couches.clear()
     ds = None
     return {"compte": bilan_total.compte, "par_type": bilan_total.par_type, "ignores": 0,
-            "textes_suspects": 0, "emprise": bilan_total.env}
+            "textes_suspects": 0, "emprise": emprise or bilan_total.env, "hors_dessin": hors}
 
 
-def _creer_sortie(chemin_gpkg, srs, ecraser):
+def _creer_sortie(chemin_gpkg, srs, ecraser, champs_attributs=None):
     pilote = ogr.GetDriverByName("GPKG")
     if os.path.exists(chemin_gpkg):
         if not ecraser:
@@ -454,6 +483,9 @@ def _creer_sortie(chemin_gpkg, srs, ecraser):
         lyr = ds.CreateLayer(nom, srs, TYPES_GEOM[nom], ["SPATIAL_INDEX=YES"])
         for n, t in CHAMPS_COMMUNS + CHAMPS[nom]:
             lyr.CreateField(ogr.FieldDefn(n, t))
+        if nom == "blocs":
+            for champ in (champs_attributs or {}).values():
+                lyr.CreateField(ogr.FieldDefn(champ, ogr.OFTString))
         couches[nom] = lyr
     return ds, couches
 
@@ -471,3 +503,71 @@ def _infos(ds, info_fichier, moteur, ignores):
         f.SetField("cle", cle)
         f.SetField("valeur", valeur)
         infos.CreateFeature(f)
+
+
+# ------------------------------------------------------------------ outils de lecture
+
+def _champs_attributs(doc):
+    """Étiquettes d'attributs présentes dans les blocs du dessin -> nom de champ
+    « att_<étiquette> » (une colonne par étiquette, interrogeable dans QGIS)."""
+    noms, pris = {}, set()
+    for bloc in doc.blocks:
+        for d in bloc.query("ATTDEF"):
+            tag = d.dxf.tag
+            if tag in noms:
+                continue
+            base = "att_" + "".join(c if c.isalnum() else "_" for c in tag.lower())[:40]
+            nom, i = base, 2
+            while nom in pris:
+                nom, i = "{}_{}".format(base, i), i + 1
+            pris.add(nom)
+            noms[tag] = nom
+    return noms
+
+
+def _signaler_xref(doc, chemin_source, journal):
+    """Liste les références externes (XREF) et dit lesquelles sont introuvables."""
+    dossier = os.path.dirname(chemin_source)
+    for bloc in doc.blocks:
+        b = bloc.block
+        if b is None or not b.is_xref:
+            continue
+        cible = b.dxf.get("xref_path", "")
+        candidats = [cible, os.path.join(dossier, cible),
+                     os.path.join(dossier, os.path.basename(cible.replace("\\", "/")))]
+        if any(c and os.path.isfile(c) for c in candidats):
+            journal("    référence externe présente mais non lue : {}".format(cible))
+        else:
+            journal("    référence externe introuvable (partie du dessin absente) : {}".format(cible))
+
+
+def _controle_coordonnees(couches, objets):
+    """Repère les objets très éloignés du reste du dessin (coordonnées absurdes,
+    restes d'anciens calages) : ils restent dans la table avec hors_dessin = 1.
+    Renvoie (nombre, emprise robuste)."""
+    if len(objets) < 20:
+        return 0, None
+    xs = sorted((o[2] + o[4]) / 2 for o in objets)
+    ys = sorted((o[3] + o[5]) / 2 for o in objets)
+    n = len(xs)
+
+    def q(v, p):
+        return v[min(n - 1, max(0, int(p * (n - 1))))]
+    x1, x2, y1, y2 = q(xs, 0.02), q(xs, 0.98), q(ys, 0.02), q(ys, 0.98)
+    portee = max(x2 - x1, y2 - y1, 1e-9)
+    marge = portee * 10
+    bx1, bx2, by1, by2 = x1 - marge, x2 + marge, y1 - marge, y2 + marge
+    hors = 0
+    env = [None, None, None, None]
+    for table, fid, a, b, c, d in objets:
+        if a < bx1 or c > bx2 or b < by1 or d > by2:
+            lyr = couches[table]
+            f = lyr.GetFeature(fid)
+            if f is not None:
+                f.SetField("hors_dessin", 1)
+                lyr.SetFeature(f)
+                hors += 1
+            continue
+        env = [a if env[0] is None else min(env[0], a), b if env[1] is None else min(env[1], b),
+               c if env[2] is None else max(env[2], c), d if env[3] is None else max(env[3], d)]
+    return hors, env

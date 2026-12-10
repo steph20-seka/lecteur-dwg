@@ -44,6 +44,23 @@ class TacheTelechargement(QgsTask):
         self.fin(ok, self.erreur)
 
 
+class TacheCalques(QgsTask):
+    def __init__(self, chemin, fin):
+        super().__init__("Lecteur DWG : lecture des calques", QgsTask.CanCancel)
+        self.chemin, self.fin, self.noms, self.erreur = chemin, fin, [], ""
+
+    def run(self):
+        try:
+            self.noms = lecteurs.lister_calques(self.chemin, self.isCanceled)
+            return True
+        except Exception as e:
+            self.erreur = str(e)
+            return False
+
+    def finished(self, ok):
+        self.fin(self.noms, self.erreur)
+
+
 class DialogueLecteurDWG(QDialog):
 
     def __init__(self, iface, parent=None):
@@ -53,7 +70,7 @@ class DialogueLecteurDWG(QDialog):
         self.setWindowTitle("Lecteur DWG")
         # fenêtre indépendante, réductible comme celles des autres plugins
         self.setWindowFlags(Qt.Window | Qt.WindowMinimizeButtonHint | Qt.WindowCloseButtonHint)
-        self.resize(720, 640)
+        self.resize(760, 820)
         self._construire()
         self.actualiser_moteurs()
         QgsApplication.messageLog().messageReceived.connect(self._message)
@@ -81,6 +98,25 @@ class DialogueLecteurDWG(QDialog):
         lb.addStretch()
         lf.addLayout(lb)
         lay.addWidget(g_fich)
+
+        # Calques CAO à importer
+        g_cal = QGroupBox("Calques à importer (tous si la liste est vide)")
+        lc = QVBoxLayout(g_cal)
+        self.l_calques = QListWidget()
+        self.l_calques.setMaximumHeight(110)
+        lc.addWidget(self.l_calques)
+        hc = QHBoxLayout()
+        b_lister = QPushButton("Lister les calques du dessin sélectionné")
+        b_lister.clicked.connect(self.lister_calques)
+        b_tous = QPushButton("Tout cocher")
+        b_tous.clicked.connect(lambda: self._cocher(Qt.Checked))
+        b_aucun = QPushButton("Tout décocher")
+        b_aucun.clicked.connect(lambda: self._cocher(Qt.Unchecked))
+        for b in (b_lister, b_tous, b_aucun):
+            hc.addWidget(b)
+        hc.addStretch()
+        lc.addLayout(hc)
+        lay.addWidget(g_cal)
 
         # Moteurs de lecture
         g_mot = QGroupBox("Moteurs de lecture")
@@ -120,7 +156,8 @@ class DialogueLecteurDWG(QDialog):
         lo.addRow("SCR du dessin :", self.w_srs)
         self.c_mode = QComboBox()
         self.c_mode.addItem("Un groupe par calque CAO", "calque")
-        self.c_mode.addItem("Quatre couches par type d'entité", "type")
+        self.c_mode.addItem("Une couche par type d'objet", "type")
+        self.c_mode.addItem("Un groupe par couleur (dessins tout sur le calque 0)", "couleur")
         self.c_mode.setCurrentIndex(max(0, self.c_mode.findData(s.value(CLE + "mode", "calque"))))
         lo.addRow("Chargement :", self.c_mode)
         self.k_poly = QCheckBox("Polylignes fermées en polygones (lots, bâtiments)")
@@ -131,8 +168,22 @@ class DialogueLecteurDWG(QDialog):
         self.k_charger.setChecked(s.value(CLE + "charger", True, type=bool))
         self.k_ecraser = QCheckBox("Écraser un GeoPackage existant de même nom")
         self.k_ecraser.setChecked(s.value(CLE + "ecraser", True, type=bool))
-        for k in (self.k_poly, self.k_papier, self.k_charger, self.k_ecraser):
+        self.k_calage = QCheckBox("Caler automatiquement les plans en coordonnées papier "
+                                  "(tableau des bornes)")
+        self.k_calage.setChecked(s.value(CLE + "calage", True, type=bool))
+        self.k_shp = QCheckBox("Exporter aussi en Shapefile")
+        self.k_shp.setChecked(s.value(CLE + "shp", False, type=bool))
+        for k in (self.k_poly, self.k_calage, self.k_papier, self.k_charger, self.k_ecraser,
+                  self.k_shp):
             lo.addRow("", k)
+        self.k_reproj = QCheckBox("Reprojeter vers :")
+        self.k_reproj.setChecked(s.value(CLE + "reproj", False, type=bool))
+        self.w_srs_cible = QgsProjectionSelectionWidget()
+        self.w_srs_cible.setCrs(QgsCoordinateReferenceSystem(
+            s.value(CLE + "srs_cible", "EPSG:4326")))
+        self.w_srs_cible.setEnabled(self.k_reproj.isChecked())
+        self.k_reproj.toggled.connect(self.w_srs_cible.setEnabled)
+        lo.addRow(self.k_reproj, self.w_srs_cible)
         self.w_sortie = QgsFileWidget()
         self.w_sortie.setStorageMode(QgsFileWidget.GetDirectory)
         self.w_sortie.setFilePath(s.value(CLE + "sortie", ""))
@@ -197,6 +248,38 @@ class DialogueLecteurDWG(QDialog):
         if chemins:
             QgsSettings().setValue(CLE + "dossier", os.path.dirname(chemins[0]))
 
+    def _cocher(self, etat):
+        for i in range(self.l_calques.count()):
+            self.l_calques.item(i).setCheckState(etat)
+
+    def lister_calques(self):
+        it = self.liste.currentItem() or (self.liste.item(0) if self.liste.count() else None)
+        if it is None:
+            QMessageBox.information(self, "Lecteur DWG", "Ajoutez d'abord un dessin.")
+            return
+        chemin = it.data(Qt.UserRole)
+        self.journal.appendPlainText("Lecture des calques de " + os.path.basename(chemin) + "...")
+        self.tache_calques = TacheCalques(chemin, self._fin_calques)
+        QgsApplication.taskManager().addTask(self.tache_calques)
+
+    def _fin_calques(self, noms, erreur):
+        self.l_calques.clear()
+        if erreur:
+            self.journal.appendPlainText("Calques illisibles : " + erreur)
+            return
+        for n in noms:
+            it = QListWidgetItem(n)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            self.l_calques.addItem(it)
+        self.journal.appendPlainText("{} calque(s) trouvé(s).".format(len(noms)))
+
+    def calques_choisis(self):
+        n = self.l_calques.count()
+        coches = [self.l_calques.item(i).text() for i in range(n)
+                  if self.l_calques.item(i).checkState() == Qt.Checked]
+        return coches if 0 < n != len(coches) else None
+
     def indiquer_oda(self):
         p, _ = QFileDialog.getOpenFileName(self, "ODAFileConverter.exe", "",
                                            "Programme (ODAFileConverter*.exe)")
@@ -234,6 +317,10 @@ class DialogueLecteurDWG(QDialog):
         s.setValue(CLE + "charger", self.k_charger.isChecked())
         s.setValue(CLE + "ecraser", self.k_ecraser.isChecked())
         s.setValue(CLE + "sortie", self.w_sortie.filePath())
+        s.setValue(CLE + "calage", self.k_calage.isChecked())
+        s.setValue(CLE + "shp", self.k_shp.isChecked())
+        s.setValue(CLE + "reproj", self.k_reproj.isChecked())
+        s.setValue(CLE + "srs_cible", self.w_srs_cible.crs().authid())
 
     def lancer(self):
         fichiers = [self.liste.item(i).data(Qt.UserRole) for i in range(self.liste.count())]
@@ -247,7 +334,14 @@ class DialogueLecteurDWG(QDialog):
         self._memoriser()
         self.journal.clear()
         self.barre.setValue(0)
-        self.tache = lancer_import(fichiers, self.w_sortie.filePath(), srs, options_courantes(),
+        options = options_courantes()
+        calques = self.calques_choisis()
+        if calques is not None:
+            if not calques:
+                QMessageBox.information(self, "Lecteur DWG", "Aucun calque coché.")
+                return
+            options["calques"] = set(calques)
+        self.tache = lancer_import(fichiers, self.w_sortie.filePath(), srs, options,
                                    self._fin_import)
         self.tache.progressChanged.connect(lambda p: self.barre.setValue(int(p)))
         self.b_go.setEnabled(False)
@@ -273,14 +367,22 @@ class DialogueLecteurDWG(QDialog):
 def options_courantes():
     """Options mémorisées (servent aussi au glisser-déposer)."""
     s = QgsSettings()
-    return {
+    options = {
         "preference": s.value(CLE + "pref", "auto"),
         "mode": s.value(CLE + "mode", "calque"),
         "polygones_fermes": s.value(CLE + "poly", True, type=bool),
         "espace_papier": s.value(CLE + "papier", False, type=bool),
         "charger": s.value(CLE + "charger", True, type=bool),
         "ecraser": s.value(CLE + "ecraser", True, type=bool),
+        "calage_auto": s.value(CLE + "calage", True, type=bool),
+        "shapefile": s.value(CLE + "shp", False, type=bool),
     }
+    if s.value(CLE + "reproj", False, type=bool):
+        cible = QgsCoordinateReferenceSystem(s.value(CLE + "srs_cible", "EPSG:4326"))
+        if cible.isValid():
+            options["srs_cible_wkt"] = cible.toWkt(Qgis.CrsWktVariant.PreferredGdal)
+            options["srs_cible_nom"] = cible.authid()
+    return options
 
 
 _taches = []  # garde une référence aux tâches en cours
