@@ -15,8 +15,9 @@ Ordre d'empilement : textes et points au-dessus, puis lignes, polygones en desso
 import os
 
 from qgis.core import (
-    Qgis, QgsCoordinateReferenceSystem, QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol,
-    QgsNullSymbolRenderer, QgsPalLayerSettings, QgsProject, QgsProperty,
+    Qgis, QgsCoordinateReferenceSystem, QgsFillSymbol, QgsGeometryGeneratorSymbolLayer,
+    QgsLineSymbol, QgsMarkerSymbol, QgsSimpleLineSymbolLayer,
+    QgsNullSymbolRenderer, QgsPalLayerSettings, QgsProject, QgsProperty, QgsRuleBasedRenderer,
     QgsSingleSymbolRenderer, QgsSymbolLayer, QgsTextFormat, QgsVectorLayer,
     QgsVectorLayerSimpleLabeling,
 )
@@ -33,8 +34,17 @@ QUADRANT = ('CASE "ancrage" WHEN 1 THEN 2 WHEN 2 THEN 1 WHEN 3 THEN 0 '
             'WHEN 7 THEN 8 WHEN 8 THEN 7 WHEN 9 THEN 6 ELSE 2 END')
 
 
+# Rapport corps / hauteur des majuscules des polices courantes
+# (la hauteur d'un texte CAO est celle des majuscules, la taille QGIS celle du corps)
+TAILLE = ('coalesce("hauteur", 2.5) * CASE '
+          'WHEN "police" ILIKE \'%times%\' THEN 1.51 '
+          'WHEN "police" ILIKE \'%courier%\' THEN 1.75 '
+          'ELSE 1.40 END')
+
+
 def _style(couche, table):
-    """Symbologie reprenant les couleurs du dessin (champ « couleur »)."""
+    """Symbologie qui reproduit le dessin à partir des champs écrits par la lecture."""
+    champs = couche.fields().names()
     if table == "textes":
         couche.setRenderer(QgsNullSymbolRenderer())
         reglage = QgsPalLayerSettings()
@@ -45,44 +55,100 @@ def _style(couche, table):
         fmt.setSize(2.5)
         fmt.setColor(QColor("#000000"))
         reglage.setFormat(fmt)
+        P = QgsPalLayerSettings.Property
         props = reglage.dataDefinedProperties()
-        # hauteur DXF = hauteur des majuscules ; taille QGIS = corps (environ 1,4 fois)
-        props.setProperty(QgsPalLayerSettings.Property.Size,
-                          QgsProperty.fromExpression('coalesce("hauteur", 2.5) * 1.4'))
-        props.setProperty(QgsPalLayerSettings.Property.Color,
-                          QgsProperty.fromExpression(COULEUR))
-        # angle DXF compté dans le sens trigonométrique, QGIS dans le sens horaire
-        props.setProperty(QgsPalLayerSettings.Property.LabelRotation,
+        props.setProperty(P.Size, QgsProperty.fromExpression(TAILLE))
+        props.setProperty(P.Color, QgsProperty.fromExpression(COULEUR))
+        props.setProperty(P.LabelRotation,
                           QgsProperty.fromExpression('-coalesce("angle", 0)'))
-        props.setProperty(QgsPalLayerSettings.Property.OffsetQuad,
-                          QgsProperty.fromExpression(QUADRANT))
+        if "police" in champs:
+            # lecture ezdxf : le point est le début de la ligne de base du texte
+            props.setProperty(P.PositionX, QgsProperty.fromExpression("$x"))
+            props.setProperty(P.PositionY, QgsProperty.fromExpression("$y"))
+            props.setProperty(P.Hali, QgsProperty.fromValue("Left"))
+            props.setProperty(P.Vali, QgsProperty.fromValue("Base"))
+            props.setProperty(P.Family, QgsProperty.fromExpression('coalesce("police", \'Arial\')'))
+            if hasattr(P, "FontStretchFactor"):
+                props.setProperty(P.FontStretchFactor, QgsProperty.fromExpression(
+                    'round(coalesce("facteur_largeur", 1) * 100)'))
+        else:
+            # lecture GDAL (secours) : ancrage approché
+            props.setProperty(P.OffsetQuad, QgsProperty.fromExpression(QUADRANT))
         reglage.setDataDefinedProperties(props)
         reglage.displayAll = True  # comme dans la CAO : aucun texte masqué
+        reglage.obstacleSettings().setIsObstacle(False)
         couche.setLabeling(QgsVectorLayerSimpleLabeling(reglage))
         couche.setLabelsEnabled(True)
         return
 
+    epaisseur = ('CASE WHEN coalesce("epaisseur", 0) > 0.25 THEN "epaisseur" ELSE 0.18 END'
+                 if "epaisseur" in champs else "0.18")
     if table == "points":
-        sym = QgsMarkerSymbol.createSimple({"name": "circle", "size": "1.2",
+        sym = QgsMarkerSymbol.createSimple({"name": "circle", "size": "0.8",
                                             "outline_style": "no"})
         sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.FillColor,
                                                   QgsProperty.fromExpression(COULEUR))
-    elif table == "lignes":
-        sym = QgsLineSymbol.createSimple({"line_width": "0.25"})
-        sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.StrokeColor,
-                                                  QgsProperty.fromExpression(COULEUR))
+        # le point d'insertion d'un bloc n'est pas dessiné (il reste interrogeable)
+        sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.Size,
+                                                  QgsProperty.fromExpression(
+            'CASE WHEN "type_cad" = \'INSERT\' THEN 0 ELSE 0.8 END'))
+        couche.setRenderer(QgsSingleSymbolRenderer(sym))
+        return
+
+    if table == "lignes":
+        couche.setRenderer(_rendu_traits(QgsLineSymbol, epaisseur, "motif" in champs))
+        return
+
+    # polygones : surfaces pleines remplies, contours fermés tracés seulement
+    if "plein" in champs:
+        remplissage = "CASE WHEN \"plein\" = 1 THEN " + COULEUR + " ELSE '0,0,0,0' END"
+        couleur_bord = "CASE WHEN \"plein\" = 1 THEN '0,0,0,0' ELSE " + COULEUR + " END"
     else:
-        sym = QgsFillSymbol.createSimple({"outline_width": "0.2"})
-        # remplissage réservé aux vraies surfaces (hachures, solides, faces) ;
-        # une polyligne fermée (cadre, lot, bâtiment) ne garde que son contour
-        sym.symbolLayer(0).setDataDefinedProperty(
-            QgsSymbolLayer.Property.FillColor, QgsProperty.fromExpression(
-                "CASE WHEN regexp_match(\"type_cad\", 'Hatch|Solid|Trace|Face') "
-                "THEN set_color_part(" + COULEUR + ", 'alpha', 115) "
-                "ELSE '0,0,0,0' END"))
-        sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.StrokeColor,
-                                                  QgsProperty.fromExpression(COULEUR))
-    couche.setRenderer(QgsSingleSymbolRenderer(sym))
+        remplissage = ("CASE WHEN regexp_match(\"type_cad\", 'Hatch|Solid|Trace|Face') "
+                       "THEN set_color_part(" + COULEUR + ", 'alpha', 115) ELSE '0,0,0,0' END")
+        couleur_bord = COULEUR
+    couche.setRenderer(_rendu_traits(QgsFillSymbol, epaisseur, "motif" in champs,
+                                     remplissage, couleur_bord))
+
+
+def _symbole(classe, epaisseur, tirets, remplissage=None, couleur_bord=COULEUR):
+    """Symbole d'un trait (ou d'une surface et de son contour)."""
+    trait = QgsSimpleLineSymbolLayer()
+    trait.setDataDefinedProperty(QgsSymbolLayer.Property.StrokeColor,
+                                 QgsProperty.fromExpression(couleur_bord))
+    trait.setDataDefinedProperty(QgsSymbolLayer.Property.StrokeWidth,
+                                 QgsProperty.fromExpression(epaisseur))
+    if tirets:
+        # motif du type de ligne, en unités du dessin (champ « motif »)
+        trait.setUseCustomDashPattern(True)
+        trait.setCustomDashPatternUnit(Qgis.RenderUnit.MapUnits)
+        trait.setDataDefinedProperty(QgsSymbolLayer.Property.CustomDash,
+                                     QgsProperty.fromField("motif"))
+    if classe is QgsLineSymbol:
+        return QgsLineSymbol([trait])
+    sym = QgsFillSymbol.createSimple({"outline_style": "no"})
+    sym.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.FillColor,
+                                              QgsProperty.fromExpression(remplissage))
+    gen = QgsGeometryGeneratorSymbolLayer.create({"geometryModifier": "boundary($geometry)",
+                                                  "SymbolType": "Line"})
+    gen.setSubSymbol(QgsLineSymbol([trait]))
+    sym.appendSymbolLayer(gen)
+    return sym
+
+
+def _rendu_traits(classe, epaisseur, avec_motif, remplissage=None, couleur_bord=COULEUR):
+    """Deux règles : trait continu quand le type de ligne n'a pas de motif,
+    trait tireté sinon (une seule règle si la table n'a pas de champ « motif »)."""
+    if not avec_motif:
+        return QgsSingleSymbolRenderer(_symbole(classe, epaisseur, False, remplissage,
+                                                couleur_bord))
+    racine = QgsRuleBasedRenderer.Rule(None)
+    for filtre, tirets, nom in (('"motif" IS NULL', False, "continu"),
+                                ('"motif" IS NOT NULL', True, "tireté")):
+        regle = QgsRuleBasedRenderer.Rule(
+            _symbole(classe, epaisseur, tirets, remplissage, couleur_bord), 0, 0, filtre, nom)
+        racine.appendChild(regle)
+    return QgsRuleBasedRenderer(racine)
 
 
 def _couche(gpkg, table, nom, filtre=None):

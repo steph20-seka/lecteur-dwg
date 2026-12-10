@@ -2,7 +2,7 @@
 name=Lecteur DWG
 qgisMinimumVersion=3.30
 description=Lit les DWG de toutes les versions (R1.4 à 2018 et suivants) et les importe dans QGIS par calque CAO.
-version=1.0
+version=1.1
 author=Seka Kouassi Stéphane
 email=
 about=Lit les DWG de toutes les versions d'AutoCAD et les DXF, puis les range dans un GeoPackage (points, textes, lignes, polygones) avec le calque, la couleur et le type de ligne. Les textes gardent leur hauteur, leur angle et leur ancrage. Moteurs : ODA File Converter s'il est installé, sinon LibreDWG (téléchargeable depuis le plugin), sinon GDAL pour le format 2000. Import en arrière-plan, glisser-déposer d'un .dwg sur QGIS, algorithme Processing utilisable par lot.

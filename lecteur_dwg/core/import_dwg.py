@@ -18,6 +18,26 @@ from .versions import CODES_ANCIENS, decrire
 TAG = "Lecteur DWG"
 
 
+def _lire_source(source, ident, gpkg, wkt_srs, info, options, journal, progression,
+                 annule):
+    """DXF : lecture fidèle par ezdxf, puis GDAL en secours.
+    GeoJSON et DWG 2000 en lecture directe : GDAL."""
+    if str(source).lower().endswith(".dxf"):
+        try:
+            from . import lecture_cao
+            return lecture_cao.lire(source, gpkg, wkt_srs, info, options, journal,
+                                    progression, annule, ident)
+        except (lecteurs.Annule, extraction.Annule):
+            raise
+        except Exception as e:
+            if "Annule" in type(e).__name__:
+                raise lecteurs.Annule()
+            journal("    lecture ezdxf impossible ({}), lecture GDAL en secours"
+                    .format(str(e).splitlines()[0][:150] if str(e) else type(e).__name__))
+    return extraction.extraire(source, ident, gpkg, wkt_srs, info, options,
+                               journal, progression, annule)
+
+
 def importer_fichier(chemin, dossier_sortie, wkt_srs, options, journal,
                      progression=lambda p: None, annule=lambda: False):
     """Convertit un DWG/DXF en GeoPackage. Renvoie un dict de résultat."""
@@ -48,8 +68,8 @@ def importer_fichier(chemin, dossier_sortie, wkt_srs, options, journal,
                 os.makedirs(sous)
                 source = fonction(chemin, sous, journal, annule) if fonction else chemin
                 try:
-                    bilan = extraction.extraire(source, ident, gpkg, wkt_srs, info, options,
-                                                journal, progression, annule)
+                    bilan = _lire_source(source, ident, gpkg, wkt_srs, info, options,
+                                         journal, progression, annule)
                 except (lecteurs.Annule, extraction.Annule):
                     raise
                 except Exception as e_dxf:
@@ -59,7 +79,7 @@ def importer_fichier(chemin, dossier_sortie, wkt_srs, options, journal,
                     journal("    DXF refusé ({}), réparation puis nouvel essai"
                             .format(str(e_dxf).splitlines()[0][-120:]))
                     source = lecteurs.reparer_dxf(source)
-                    bilan = extraction.extraire(source, ident, gpkg, wkt_srs, info, options,
+                    bilan = _lire_source(source, ident, gpkg, wkt_srs, info, options,
                                                 journal, progression, annule)
             except (lecteurs.Annule, extraction.Annule):
                 raise lecteurs.Annule()
